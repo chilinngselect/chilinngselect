@@ -10,7 +10,7 @@ I start from the problem, not the tool: who does what, where it breaks, and how 
 
 **Operating system**
 
-- **[cowork-template](https://github.com/chilinngselect/cowork-template)** - The workspace I run my own work in: every rule and fact lives in exactly one place, workstations load only when needed, memory stays small, and monthly audits keep it clean.
+- **[ai-starter](https://github.com/chilinngselect/ai-starter)** - The workspace I run my own work in: every rule and fact lives in exactly one place, workstations load only when needed, memory stays small, and monthly audits keep it clean.
 
 **Daily planning**
 
