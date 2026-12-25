@@ -1,32 +1,52 @@
 'use strict';
 // Link shape: #<database host>/<room>/<h | judge id>. "h" is the organiser.
+// Host "local" means one phone enters everything and no database is needed.
+// Inside Claude (IN_CLAUDE) that one phone is also backed up to the page's own storage.
+const inClaude = !!window.IN_CLAUDE;
+let cloudAsk = null;
+const cloud = () => cloudAsk ||= inClaude && window.claude?.use ? window.claude.use('db').catch(() => null) : Promise.resolve(null);
 const app = document.getElementById('app');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const memory = {};   // used when the browser refuses to save, so the page still works while open
 const store = {
-  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode: keep going */ } }
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k) ?? memory[k] ?? 'null') ?? d; } catch { return JSON.parse(memory[k] ?? 'null') ?? d; } },
+  set(k, v) { const t = JSON.stringify(v); try { localStorage.setItem(k, t); delete memory[k]; return true; } catch { memory[k] = t; return false; } }
 };
-const okHost = h => /^[a-z0-9-]+(\.[a-z0-9-]+)?\.firebasedatabase\.app$|^[a-z0-9-]+\.firebaseio\.com$|^127\.0\.0\.1:\d+$/.test(h);
+const okHost = h => /^local$|^[a-z0-9-]+(\.[a-z0-9-]+)?\.firebasedatabase\.app$|^[a-z0-9-]+\.firebaseio\.com$|^127\.0\.0\.1:\d+$/.test(h);
 const local = h => h.startsWith('127.0.0.1');
 const roomUrl = (h, r) => `${local(h) ? 'http' : 'https'}://${h}/rooms/${r}.json${local(h) ? '?ns=demo-battle' : ''}`;
 
 let at = null, base = null, room = {}, pending = {}, loaded = false;
 let es = null, live = false, beat = 0, sending = false, sendErr = '', retry = 0;
 let ui = {};
+let unsub = null, cloudOk = false, cloudOn = false, kept = true;
 
 /* ---------- live connection ---------- */
 function open_(h, r, me) {
-  at = { h, r, me, key: `room/${r}/${me}` };
+  at = { h, r, me, one: h === 'local', key: `room/${r}/${me}` };
   const saved = store.get(at.key, {});
-  base = saved.base || null; pending = saved.pending || {}; loaded = false;
-  ui = { tab: 'setup', entry: null, sel: null, slots: [], tie: [], draft: {} };
+  base = saved.base || null; pending = saved.pending || {}; loaded = false; cloudOk = false; cloudOn = false; sendErr = '';
+  ui = { tab: h === 'local' && room0(saved) ? 'score' : 'setup', votes: {}, order: 'player', entry: null, sel: null, slots: [], tie: [], draft: {} };
   merge(); connect(); flush();
 }
+const room0 = saved => !!(saved.base?.cfg || saved.pending?.cfg);
 function merge() {
   room = Object.entries(pending).reduce((o, [p, v]) => L.setPath(o, p, v), base || {});
 }
-function keep() { store.set(at.key, { base, pending }); }
+function keep() { kept = store.set(at.key, { base, pending }); }
+async function connectOne() {
+  const here = at; live = true; loaded = !inClaude;
+  const db = await cloud(); if (here !== at) return;
+  if (!db) { loaded = true; draw(); return flush(); }
+  cloudOn = true;
+  unsub = db.doc('rooms/' + here.r).onSnapshot(s => {
+    if (here !== at || s.metadata.fromCache || s.metadata.hasPendingWrites) return;
+    if (s.exists && !sending) base = s.data();
+    cloudOk = loaded = true; merge(); keep(); draw(); flush();
+  }, () => { if (here === at) { cloudOk = false; loaded = true; sendErr = '備份中斷'; draw(); } });
+}
 function connect() {
+  if (at.one) { if (!unsub) connectOne(); return; }
   if (es) es.close();
   live = false; beat = Date.now();
   const mine = es = new EventSource(roomUrl(at.h, at.r));
@@ -42,20 +62,25 @@ function connect() {
   mine.addEventListener('keep-alive', () => { beat = Date.now(); });
   mine.onerror = () => { if (mine !== es) return; live = false; draw(); if (mine.readyState === 2) setTimeout(() => mine === es && connect(), 2500); };
 }
-setInterval(() => { if (at && Date.now() - beat > 50000) connect(); }, 5000);
+setInterval(() => { if (at && !at.one && Date.now() - beat > 50000) connect(); }, 5000);
 addEventListener('online', () => { if (at) { connect(); flush(); } });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { awake(); if (at) { connect(); flush(); } } });
 
 function write(updates) { pending = L.queue(pending, updates); merge(); keep(); draw(); flush(); }
 async function flush() {
   if (sending || !at || !Object.keys(pending).length) return;
+  if (at.one && inClaude && !cloudOn && !loaded) return;   // still finding out whether there is a backup store
+  if (at.one && cloudOn && !cloudOk) return;                // never overwrite a backup we have not read yet
   sending = true; clearTimeout(retry);
   const here = at, sent = { ...pending };
   try {
+    if (here.one) { if (cloudOn) await (await cloud()).doc('rooms/' + here.r).set(room); }
+    else {
     const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 10000);
     const res = await fetch(roomUrl(here.h, here.r), { method: 'PATCH', body: JSON.stringify(sent), signal: stop.signal });
     clearTimeout(timer);
     if (!res.ok) throw Object.assign(new Error(), { status: res.status });
+    }
     if (here === at) {
       for (const [p, v] of Object.entries(sent)) {
         base = L.setPath(base, p, v);
@@ -63,9 +88,9 @@ async function flush() {
       }
       sendErr = ''; merge(); keep();
     }
-  } catch (e) { sendErr = e.status ? `資料庫拒絕(${e.status})` : '未連線'; }
+  } catch (e) { sendErr = here.one ? '未能備份' : e.status ? `資料庫拒絕(${e.status})` : '未連線'; }
   sending = false; draw();
-  if (Object.keys(pending).length) retry = setTimeout(flush, sendErr ? 2000 : 0);
+  if (Object.keys(pending).length) retry = setTimeout(flush, sendErr ? (at?.one ? 5000 : 2000) : 0);
 }
 let lock = null;
 async function awake() { try { lock = await navigator.wakeLock?.request('screen'); } catch { lock = null; } }
@@ -83,7 +108,7 @@ function draw(force) {
 }
 addEventListener('pointerdown', () => { held = true; }, true);
 for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => setTimeout(() => { held = false; }, 60), true);
-app.addEventListener('input', e => { if (e.target.dataset.draft !== undefined) ui.draft[e.target.id] = e.target.value; });
+app.addEventListener('input', e => { if (e.target.dataset.draft !== undefined) { ui.draft[e.target.id] = e.target.value; if (!at) store.set('draft', ui.draft); } });
 
 const btn = (act, text, cls = '', arg = '', extra = '') => `<button class="${cls}" data-act="${act}" data-arg="${esc(arg)}" ${extra}>${text}</button>`;
 // Risky buttons need a second tap within 4 seconds.
@@ -93,6 +118,11 @@ const tag = id => { const p = P(id); return `${esc(p.no)} ${esc(p.name)}`; };
 function top_(sub) {
   const n = Object.keys(pending).length;
   const s = n ? (sendErr || !live ? [`未送出${n}項`, 'bad'] : ['傳送中', '']) : live ? ['已同步', ''] : ['重新連線中', 'bad'];
+  if (at.one) {
+    const t = !kept && !cloudOn ? ['未能儲存', 'bad'] : sendErr ? ['未備份', 'bad'] : n ? ['備份中', ''] : ['已儲存', ''];
+    return `<header><b>${esc(room.cfg?.name)}<small>一部手機輸入</small></b><span class="net ${t[1]}" role="status">${t[0]}</span></header>` +
+      (sendErr ? `<p class="pad warn">${esc(sendErr)}，${kept ? '分數暫時只存在這部手機，會自動再試。' : '請不要關閉這一頁。'}</p>` : '');
+  }
   return `<header><b>${esc(room.cfg?.name)}<small>${esc(sub)}</small></b><span class="net ${s[1]}" role="status">${s[0]}</span></header>` +
     (n && sendErr ? `<p class="pad warn">${esc(sendErr)}，分數已存在手機，會自動重送。請勿清除瀏覽器資料。</p>` : '');
 }
@@ -105,13 +135,13 @@ function view() {
 }
 
 function create() {
-  const old = store.get('mine', []);
+  const mine = store.get('mine', []), old = [...mine, ...(ui.cloudRooms || []).filter(c => !mine.some(m => m.hash === c.hash))].slice(0, 10);
   const f = (id, label, hint, tagName = 'input', ph = '') => `<label for="${id}">${label}<small>${hint}</small></label>` +
     (tagName === 'input' ? `<input id="${id}" data-draft placeholder="${ph}" autocomplete="off">` : `<textarea id="${id}" data-draft placeholder="${ph}"></textarea>`);
   return `<div class="pad"><h1>舞蹈比賽計分</h1>
     ${old.length ? `<h2>繼續之前的比賽</h2>${old.map(o => btn('goto', esc(o.name), 'go', o.hash)).join('<p></p>')}<h2>建立新比賽</h2>` : ''}
     ${f('name', '比賽名稱', '評審會在手機頂部看到')}
-    ${f('db', 'Firebase資料庫網址', '以https開頭，填一次就會記住')}
+    ${inClaude ? '' : f('db', 'Firebase資料庫網址(可以不填)', '不填：這一部手機輸入所有評審的分數。填了：每位評審用自己手機')}
     ${f('js', '評審', '每行一位', 'textarea', '評審A&#10;評審B&#10;評審C')}
     ${f('ps', '選手', '每行一位。名字前面可以加號碼，不加就自動編號', 'textarea', '小明&#10;阿花&#10;或者：12 小明')}
     <label>滿分</label><div class="seg">${[10, 100].map(x => btn('max', x + '分', '', x, `aria-pressed="${(ui.max || 10) === x}"`)).join('')}</div>
@@ -121,22 +151,48 @@ function create() {
 
 /* ---------- organiser ---------- */
 function host() {
-  const tabs = [['setup', '設定'], ['rank', '海選排名'], ['battle', '對戰']];
+  const tabs = [['setup', '設定'], ...(at.one ? [['score', '計分']] : []), ['rank', '排名'], ['battle', '對戰']];
   return top_('主辦') + `<nav class="seg">${tabs.map(([k, t]) => btn('tab', t, '', k, `aria-pressed="${ui.tab === k}"`)).join('')}</nav><div class="pad">` +
-    ({ setup: hostSetup, rank: hostRank, battle: hostBattle }[ui.tab])() + '</div>';
+    ({ setup: hostSetup, score: oneScore, rank: hostRank, battle: hostBattle }[ui.tab])() + '</div>';
 }
 const link = me => location.href.split('#')[0] + `#${at.h}/${at.r}/${me}`;
 function qr(text) { const q = qrcode(0, 'M'); q.addData(text); q.make(); return `<div class="qr">${q.createSvgTag({ cellSize: 4, margin: 2, scalable: true })}</div>`; }
 function hostSetup() {
   const js = L.judges(room), ps = L.players(room), locked = !!room.qual;
-  return `<h2>評審連結</h2><p class="dim">每人一條，不可共用。讓評審掃QR code，或者複製後傳給對方。</p>` +
-    js.map(j => `<div class="row"><span class="f">${esc(j.name)}</span>${btn('qr', 'QR', '', j.id)}${btn('copy', ui.copied === j.id ? '已複製' : '複製', '', j.id)}${locked ? '' : risky('delJudge', '刪除', j.id)}</div>${ui.qr === j.id ? qr(link(j.id)) : ''}`).join('') +
+  return (at.one ? '<h2>評審</h2>' : `<h2>評審連結</h2><p class="dim">每人一條，不可共用。讓評審掃QR code，或者複製後傳給對方。</p>`) +
+    js.map(j => `<div class="row"><span class="f">${esc(j.name)}</span>${at.one ? '' : btn('qr', 'QR', '', j.id) + btn('copy', ui.copied === j.id ? '已複製' : '複製', '', j.id)}${locked ? '' : risky('delJudge', '刪除', j.id)}</div>${ui.qr === j.id ? qr(link(j.id)) : ''}`).join('') +
     (ui.copyText ? `<p>無法自動複製，請長按選取：</p><textarea readonly>${esc(ui.copyText)}</textarea>` : '') +
     (locked ? '<p class="dim">晉級名單已確定，評審和選手已鎖定。要改的話，先到「對戰」分頁退回海選。</p>' :
       `<label for="nj">加評審</label><input id="nj" data-draft autocomplete="off"><p></p>${btn('addJudge', '加入評審')}`) +
     `<h2>選手(${ps.length}位)</h2>` + (locked ? '' : `<label for="np">加選手<small>每行一位</small></label><textarea id="np" data-draft></textarea>${ui.err ? `<p class="warn" role="alert">${esc(ui.err)}</p>` : ''}<p></p>${btn('addPlayers', '加入選手')}`) +
     ps.map(p => `<div class="row"><span class="n">${esc(p.no)}</span><span class="f">${esc(p.name)}</span>${locked ? '' : risky('delPlayer', '刪除', p.id)}</div>`).join('') +
-    `<h2>主辦連結</h2><p class="dim">存一條給自己，換手機也能接手。不要傳給評審。</p>${btn('copy', ui.copied === 'h' ? '已複製' : '複製主辦連結', '', 'h')} ${btn('home', '回到首頁')}`;
+    (at.one ? `<p></p>${btn('home', '回到首頁')}` : `<h2>主辦連結</h2><p class="dim">存一條給自己，換手機也能接手。不要傳給評審。</p>${btn('copy', ui.copied === 'h' ? '已複製' : '複製主辦連結', '', 'h')} ${btn('home', '回到首頁')}`);
+}
+// One phone: a score box per judge for each contestant.
+function oneScore() {
+  if (room.qual) return '<p>晉級名單已確定，請到「對戰」。要改分，先在「對戰」退回海選。</p>';
+  const js = L.judges(room), ps = L.players(room), max = room.cfg.max || 10, has = (j, p) => room.s?.[j]?.[p];
+  if (!js.length || !ps.length) return '<p>先在「設定」加入評審和選手。</p>';
+  if (!ps.some(p => p.id === ui.sel) || !js.some(j => j.id === ui.j)) {
+    const p = ps.find(q => js.some(j => has(j.id, q.id) === undefined)) || ps[0];
+    ui.sel = p.id; ui.j = (js.find(j => has(j.id, p.id) === undefined) || js[0]).id; ui.entry = null;
+  }
+  const p = P(ui.sel), left = ps.length * js.length - ps.reduce((n, q) => n + js.filter(j => has(j.id, q.id) !== undefined).length, 0);
+  const rows = Object.fromEntries(L.ranking(room).map(r => [r.id, r]));
+  return `<div class="who one"><i>${esc(p.no)}</i><span>${esc(p.name)}</span></div>
+    <div class="boxes">${js.map(j => btn('jsel', `<small>${esc(j.name)}</small>${j.id === ui.j ? esc(ui.entry ?? has(j.id, ui.sel) ?? '–') : has(j.id, ui.sel) ?? '–'}`, '', j.id, `aria-pressed="${j.id === ui.j}"`)).join('')}</div>
+    ${keys()}${btn('saveOne', !left && ui.entry === null ? '全部輸入完了' : '儲存，下一個', 'go', '', ui.entry === null || !/\d/.test(ui.entry) ? 'disabled' : '')}
+    <p class="${ui.err ? 'warn' : 'dim'}" role="status">${ui.err ? esc(ui.err) : left ? `還欠${left}個分數，滿分${max}。` : '全部齊了，可以去「排名」。'}</p>
+    <div class="seg">${[['player', '逐位選手輸入'], ['judge', '逐位評審輸入']].map(([k, t]) => btn('order', t, '', k, `aria-pressed="${ui.order === k}"`)).join('')}</div>
+    <div class="list">${ps.map(q => btn('sel', `<span class="n">${esc(q.no)}</span><span class="f">${esc(q.name)}</span><strong>${rows[q.id].missing ? `欠${rows[q.id].missing}` : rows[q.id].total}</strong>`, q.id === ui.sel ? 'on' : '', q.id)).join('')}</div>`;
+}
+const keys = () => `<div class="keys">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '.', 0].map(k => btn('key', k, '', k, k === '.' ? 'aria-label="小數點"' : '')).join('')}${btn('key', '⌫', '', 'x', 'aria-label="刪除"')}</div>`;
+// One phone: tap the name each judge chose, then confirm the match.
+function oneVote(m, js) {
+  const key = m.id + '/' + m.k; if (ui.mkey !== key) { ui.mkey = key; ui.votes = {}; }
+  const n = js.filter(j => ui.votes[j.id]).length;
+  return `<h2>${m.title}${m.extra ? `，平手加賽第${m.extra}次` : ''}</h2>` + js.map(j => `<p class="jn">${esc(j.name)}選：</p><div class="two">${[[m.a, 'a'], [m.b, 'b']].map(([id, c]) => btn('mark', tag(id), `${c} ${ui.votes[j.id] ? (ui.votes[j.id] === id ? 'pick' : 'off') : ''}`, j.id + '/' + id, `aria-pressed="${ui.votes[j.id] === id}"`)).join('')}</div>`).join('') +
+    `<p></p>${btn('decide', n < js.length ? `已選${n}/${js.length}位評審` : '確定這場結果', 'go', '', n < js.length ? 'disabled' : '')}`;
 }
 function hostRank() {
   const rows = L.ranking(room), js = L.judges(room), size = room.cfg.size || 8, c = L.cut(rows, size);
@@ -157,7 +213,7 @@ function hostRank() {
   return out + `<p></p>${btn('copyAll', ui.copied === 'all' ? '已複製' : '複製全部結果')}`;
 }
 function hostBattle() {
-  if (!room.qual) return '<p>先在「海選排名」確定晉級名單。</p>';
+  if (!room.qual) return '<p>先在「排名」確定晉級名單。</p>';
   const q = Object.values(room.qual), size = room.cfg.size || 8;
   const back = `<h2>退回</h2><p class="dim">會清除對戰表和所有投票，海選分數保留。</p>${risky('unqual', '退回海選')}`;
   if (!room.br) {
@@ -170,9 +226,10 @@ function hostBattle() {
   const b = L.bracket(room), js = L.judges(room);
   const side = (m, id, n) => `<div class="s ${m.winner && id ? (m.winner === id ? 'win' : 'lose') : ''}"><span>${id ? tag(id) : id === null ? '輪空' : '待定'}</span>${m.state === 'done' ? n + '票' : ''}</div>`;
   return (b.champion ? `<div class="champ">冠軍<b>${tag(b.champion)}</b></div>` : '') +
+    (at.one && b.current ? oneVote(b.current, js) : '') +
     b.rounds.map(r => `<h2>${r.name}</h2>` + r.matches.map(m => {
       const now = b.current?.id === m.id;
-      const info = now ? `進行中${m.extra ? `，平手，加賽第${m.extra}次` : ''}。已投：${js.filter(j => m.votes[j.id]).map(j => esc(j.name)).join('、') || '未有'}` : { done: '完成', bye: '輪空', open: '等候', wait: '等候' }[m.state];
+      const info = now ? `進行中${m.extra ? `，平手，加賽第${m.extra}次` : ''}${at.one ? '' : '。已投：' + (js.filter(j => m.votes[j.id]).map(j => esc(j.name)).join('、') || '未有')}` : { done: '完成', bye: '輪空', open: '等候', wait: '等候' }[m.state];
       return `<div class="m ${now ? 'now' : ''}"><div class="t"><span>${m.title}，${info}</span>${m.state === 'done' || (now && (m.extra || Object.keys(m.votes).length)) ? risky('reset', '重投', m.id) : ''}</div>${side(m, m.a, m.va)}${side(m, m.b, m.vb)}</div>`;
     }).join('')).join('') + btn('copyAll', ui.copied === 'all' ? '已複製' : '複製全部結果') + back;
 }
@@ -193,7 +250,7 @@ function judge() {
   if (!ps.some(p => p.id === ui.sel)) { ui.sel = (ps.find(p => mine[p.id] === undefined) || ps[0]).id; ui.entry = null; }
   const p = P(ui.sel), has = mine[ui.sel];
   return head + `<div class="who"><i>${esc(p.no)}</i><span>${esc(p.name)}</span><output>${esc(ui.entry ?? has ?? '–')}</output></div>
-    <div class="keys">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '.', 0].map(k => btn('key', k, '', k, k === '.' ? 'aria-label="小數點"' : '')).join('')}${btn('key', '⌫', '', 'x', 'aria-label="刪除"')}</div>
+    ${keys()}
     <div class="pad">${btn('save', done === ps.length && ui.entry === null ? '全部評完了' : '儲存，下一位', 'go', '', ui.entry === null || !/\d/.test(ui.entry) ? 'disabled' : '')}
     <p class="${ui.err ? 'warn' : 'dim'}" role="status">${ui.err ? esc(ui.err) : `已評${done}/${ps.length}位，滿分${max}。按下面的名字可以改分。`}</p>
     <div class="list">${ps.map(q => btn('sel', `<span class="n">${esc(q.no)}</span><span class="f">${esc(q.name)}</span><strong>${mine[q.id] ?? '未評'}</strong>`, q.id === ui.sel ? 'on' : '', q.id)).join('')}</div></div>`;
@@ -218,23 +275,33 @@ async function copy(text, mark) {
   draw(true); setTimeout(() => { ui.copied = ''; draw(); }, 2000);
 }
 const newId = (ids) => Math.max(0, ...ids.map(i => parseInt(i.slice(1), 10))) + 1;
+const remember = (name, hash) => store.set('mine', [{ name, hash }, ...store.get('mine', [])].slice(0, 10));
+// Inside Claude the address bar cannot carry the room, so remember it instead.
+function go(hash) { if (inClaude) { store.set('last', hash); route(); } else if (location.hash === hash) route(); else { location.hash = hash; if (hash.startsWith('#local')) route(); } }
 const act = {
-  goto(h) { location.hash = h; }, home() { location.hash = ''; },
+  goto(h) { go(h); }, home() { go(''); },
   max(x) { ui.max = +x; },
   async create() {
     if (ui.busy) return;
-    const h = val('db').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase(), names = val('js').split(/\r?\n/).map(x => x.trim().slice(0, 30)).filter(Boolean);
+    const h = inClaude || !val('db') ? 'local' : val('db').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase(), names = val('js').split(/\r?\n/).map(x => x.trim().slice(0, 30)).filter(Boolean);
     const { players, clash } = L.parsePlayers(val('ps'), []);
     ui.err = !val('name') ? '請填比賽名稱。' : !okHost(h) ? '資料庫網址不對，應該以firebasedatabase.app或firebaseio.com結尾。' : !names.length ? '至少填1位評審。' : clash.length ? `選手號碼重複：${clash.join('、')}` : '';
     if (ui.err) return;
     const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789', r = [...crypto.getRandomValues(new Uint8Array(24))].map(x => abc[x % abc.length]).join('');
     const cfg = { name: val('name').slice(0, 60), size: Object.keys(players).length >= 32 ? 16 : 8, max: ui.max || 10, judges: Object.fromEntries(names.map((n, i) => ['j' + (i + 1), n])) };
+    if (h === 'local') {
+      store.set(`room/${r}/h`, { base: {}, pending: { cfg, p: players } });
+      const first = { cfg, p: players };
+      remember(cfg.name, `#local/${r}/h`); store.set('draft', {}); ui.draft = {}; go(`#local/${r}/h`);
+      if (!room.cfg) write(first);
+      return;
+    }
     ui.busy = true; draw(true);
     try {
       const res = await fetch(roomUrl(h, r), { method: 'PATCH', body: JSON.stringify({ cfg, p: players }) });
       if (!res.ok) throw Object.assign(new Error(), { status: res.status });
       const hash = `#${h}/${r}/h`;
-      store.set('db', 'https://' + h); store.set('mine', [{ name: cfg.name, hash }, ...store.get('mine', [])].slice(0, 5));
+      store.set('db', 'https://' + h); remember(cfg.name, hash);
       location.hash = hash;
     } catch (e) { ui.err = e.status === 401 || e.status === 403 ? '資料庫拒絕寫入。請檢查「規則」分頁有沒有貼好並按「發布」。' : '連不上資料庫，請檢查網址和網絡。'; }
     ui.busy = false;
@@ -274,7 +341,24 @@ const act = {
   },
   reset(id) { write(L.resetPaths(room, id)); },
   unqual() { ui.slots = []; ui.tie = []; write({ qual: null, br: null, v: null, rst: null }); },
-  sel(id) { ui.sel = id; ui.entry = null; ui.err = ''; scrollTo(0, 0); },
+  sel(id) { ui.sel = id; ui.entry = null; ui.err = ''; if (at.one) { const j = L.judges(room).find(x => room.s?.[x.id]?.[id] === undefined); if (j && ui.order === 'player') ui.j = j.id; } scrollTo(0, 0); },
+  jsel(id) { ui.j = id; ui.entry = null; ui.err = ''; }, order(k) { ui.order = k; },
+  saveOne() {
+    const v = parseFloat(ui.entry); if (!Number.isFinite(v) || room.qual) return;
+    const path = `s/${ui.j}/${ui.sel}`, after = L.setPath(room, path, v), cells = [];
+    const js = L.judges(room), ps = L.players(room);
+    if (ui.order === 'player') ps.forEach(p => js.forEach(j => cells.push([j.id, p.id]))); else js.forEach(j => ps.forEach(p => cells.push([j.id, p.id])));
+    const i = cells.findIndex(c => c[0] === ui.j && c[1] === ui.sel);
+    const next = [...cells.slice(i + 1), ...cells.slice(0, i)].find(([j, p]) => after.s?.[j]?.[p] === undefined);
+    ui.entry = null; ui.err = ''; if (next) [ui.j, ui.sel] = next;
+    write({ [path]: v });
+  },
+  mark(x) { const [j, id] = x.split('/'); ui.votes = { ...ui.votes, [j]: id }; },
+  decide() {
+    const m = L.bracket(room)?.current, js = L.judges(room);
+    if (!m || m.id + '/' + m.k !== ui.mkey || !js.every(j => [m.a, m.b].includes(ui.votes[j.id]))) return;
+    write(Object.fromEntries(js.map(j => [`v/${m.id}/r${m.k}/${j.id}`, ui.votes[j.id]]))); scrollTo(0, 0);
+  },
   key(k) {
     const max = room.cfg.max || 10; let e = ui.entry ?? ''; ui.err = '';
     if (k === 'x') { e = ui.entry === null ? '' : e.slice(0, -1); ui.entry = e; return; }
@@ -313,12 +397,17 @@ app.addEventListener('click', async e => {
 /* ---------- start ---------- */
 function route() {
   if (es) { es.close(); es = null; }
-  const [h, r, me] = decodeURIComponent(location.hash.slice(1)).split('/');
+  if (unsub) { unsub(); unsub = null; }
+  let where = ''; try { where = decodeURIComponent((inClaude ? store.get('last', '') : location.hash).slice(1)); } catch { /* broken link: show the start page */ }
+  const [h, r, me] = where.split('/');
   at = null; shown = '';
   if (okHost(h || '') && /^[A-Za-z0-9]{20,}$/.test(r || '') && /^(h|j\d+)$/.test(me || '')) open_(h, r, me);
-  else ui = { draft: { db: store.get('db', '') } };
+  else {
+    ui = { draft: { db: store.get('db', ''), ...store.get('draft', {}) } };
+    cloud().then(db => db?.collection('rooms').get()).then(q => { if (q && !at) { ui.cloudRooms = q.docs.map(d => ({ name: d.data().cfg?.name || '未命名', hash: `#local/${d.id}/h` })); draw(); } }).catch(() => {});
+  }
   draw(true);
 }
 addEventListener('hashchange', route);
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!inClaude && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 route(); awake();

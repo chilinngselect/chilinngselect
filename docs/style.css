@@ -50,3 +50,10 @@ nav.seg{margin:0 16px 8px;position:sticky;top:6px;z-index:2}
 .pair{display:grid;grid-template-columns:56px 1fr 1fr;gap:6px;align-items:center;margin:6px 0}
 .pair button{padding:6px;color:#fff}.pair button.empty{background:var(--soft);color:var(--dim)}
 .champ{background:var(--go);color:#161616;padding:28px 16px;text-align:center;font-size:20px}.champ b{display:block;font-size:44px;line-height:1.1}
+/* one phone */
+.one{margin:0 -16px}.one~.keys{padding:10px 0}
+.boxes{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.boxes button{flex:1 1 84px;padding:4px;font-size:22px;font-weight:800;line-height:1.2}
+.boxes small{display:block;font-size:13px;font-weight:500}.boxes button[aria-pressed=true]{background:var(--go);color:#161616}
+.jn{margin:10px 0 4px;font-weight:700}.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}.two button{color:#fff;min-height:56px}
+.two .off{opacity:.3}.two .pick{outline:4px solid var(--go);outline-offset:-4px}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
