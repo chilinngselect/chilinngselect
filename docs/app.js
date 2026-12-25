@@ -1,0 +1,324 @@
+'use strict';
+// Link shape: #<database host>/<room>/<h | judge id>. "h" is the organiser.
+const app = document.getElementById('app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode: keep going */ } }
+};
+const okHost = h => /^[a-z0-9-]+(\.[a-z0-9-]+)?\.firebasedatabase\.app$|^[a-z0-9-]+\.firebaseio\.com$|^127\.0\.0\.1:\d+$/.test(h);
+const local = h => h.startsWith('127.0.0.1');
+const roomUrl = (h, r) => `${local(h) ? 'http' : 'https'}://${h}/rooms/${r}.json${local(h) ? '?ns=demo-battle' : ''}`;
+
+let at = null, base = null, room = {}, pending = {}, loaded = false;
+let es = null, live = false, beat = 0, sending = false, sendErr = '', retry = 0;
+let ui = {};
+
+/* ---------- live connection ---------- */
+function open_(h, r, me) {
+  at = { h, r, me, key: `room/${r}/${me}` };
+  const saved = store.get(at.key, {});
+  base = saved.base || null; pending = saved.pending || {}; loaded = false;
+  ui = { tab: 'setup', entry: null, sel: null, slots: [], tie: [], draft: {} };
+  merge(); connect(); flush();
+}
+function merge() {
+  room = Object.entries(pending).reduce((o, [p, v]) => L.setPath(o, p, v), base || {});
+}
+function keep() { store.set(at.key, { base, pending }); }
+function connect() {
+  if (es) es.close();
+  live = false; beat = Date.now();
+  const mine = es = new EventSource(roomUrl(at.h, at.r));
+  const on = e => {
+    if (mine !== es) return;
+    const { path, data } = JSON.parse(e.data);
+    if (e.type === 'put') base = L.setPath(base, path, data);
+    else for (const [k, v] of Object.entries(data || {})) base = L.setPath(base, path + '/' + k, v);
+    if (e.type === 'put' && path === '/' && data === null) base = null;
+    live = loaded = true; beat = Date.now(); merge(); keep(); draw(); flush();
+  };
+  mine.addEventListener('put', on); mine.addEventListener('patch', on);
+  mine.addEventListener('keep-alive', () => { beat = Date.now(); });
+  mine.onerror = () => { if (mine !== es) return; live = false; draw(); if (mine.readyState === 2) setTimeout(() => mine === es && connect(), 2500); };
+}
+setInterval(() => { if (at && Date.now() - beat > 50000) connect(); }, 5000);
+addEventListener('online', () => { if (at) { connect(); flush(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { awake(); if (at) { connect(); flush(); } } });
+
+function write(updates) { pending = L.queue(pending, updates); merge(); keep(); draw(); flush(); }
+async function flush() {
+  if (sending || !at || !Object.keys(pending).length) return;
+  sending = true; clearTimeout(retry);
+  const here = at, sent = { ...pending };
+  try {
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 10000);
+    const res = await fetch(roomUrl(here.h, here.r), { method: 'PATCH', body: JSON.stringify(sent), signal: stop.signal });
+    clearTimeout(timer);
+    if (!res.ok) throw Object.assign(new Error(), { status: res.status });
+    if (here === at) {
+      for (const [p, v] of Object.entries(sent)) {
+        base = L.setPath(base, p, v);
+        if (pending[p] === v) delete pending[p];
+      }
+      sendErr = ''; merge(); keep();
+    }
+  } catch (e) { sendErr = e.status ? `資料庫拒絕(${e.status})` : '未連線'; }
+  sending = false; draw();
+  if (Object.keys(pending).length) retry = setTimeout(flush, sendErr ? 2000 : 0);
+}
+let lock = null;
+async function awake() { try { lock = await navigator.wakeLock?.request('screen'); } catch { lock = null; } }
+
+/* ---------- drawing ---------- */
+// Never redraw while a finger is down or someone is typing: it would swallow the tap or break 中文 input.
+let held = false, due = 0, shown = '';
+const typing = () => /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName) && app.contains(document.activeElement);
+function draw(force) {
+  if (!force && (held || typing())) { clearTimeout(due); due = setTimeout(draw, 250); return; }
+  const html = view();
+  if (html === shown) return;
+  shown = html; app.innerHTML = html;
+  app.querySelectorAll('[data-draft]').forEach(e => { e.value = ui.draft[e.id] ?? e.value; });
+}
+addEventListener('pointerdown', () => { held = true; }, true);
+for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => setTimeout(() => { held = false; }, 60), true);
+app.addEventListener('input', e => { if (e.target.dataset.draft !== undefined) ui.draft[e.target.id] = e.target.value; });
+
+const btn = (act, text, cls = '', arg = '', extra = '') => `<button class="${cls}" data-act="${act}" data-arg="${esc(arg)}" ${extra}>${text}</button>`;
+// Risky buttons need a second tap within 4 seconds.
+const risky = (act, text, arg = '', cls = '') => { const on = ui.arm === act + arg; return btn('arm', on ? '再按一次確定' : text, on ? cls + ' arm' : cls, arg, `data-do="${act}"`); };
+const P = id => room.p?.[id] || { no: '', name: '(已刪除)' };
+const tag = id => { const p = P(id); return `${esc(p.no)} ${esc(p.name)}`; };
+function top_(sub) {
+  const n = Object.keys(pending).length;
+  const s = n ? (sendErr || !live ? [`未送出${n}項`, 'bad'] : ['傳送中', '']) : live ? ['已同步', ''] : ['重新連線中', 'bad'];
+  return `<header><b>${esc(room.cfg?.name)}<small>${esc(sub)}</small></b><span class="net ${s[1]}" role="status">${s[0]}</span></header>` +
+    (n && sendErr ? `<p class="pad warn">${esc(sendErr)}，分數已存在手機，會自動重送。請勿清除瀏覽器資料。</p>` : '');
+}
+function view() {
+  if (!at) return create();
+  if (!room.cfg) return `<div class="pad"><h1>${loaded ? '找不到這場比賽' : '連線中…'}</h1><p>${loaded ? '請向主辦重新拿連結。' : '如果等很久，請檢查網絡。'}</p></div>`;
+  if (at.me === 'h') return host();
+  if (!room.cfg.judges?.[at.me]) return `<div class="pad"><h1>這條評審連結已停用</h1><p>請向主辦拿新連結。</p></div>`;
+  return judge();
+}
+
+function create() {
+  const old = store.get('mine', []);
+  const f = (id, label, hint, tagName = 'input', ph = '') => `<label for="${id}">${label}<small>${hint}</small></label>` +
+    (tagName === 'input' ? `<input id="${id}" data-draft placeholder="${ph}" autocomplete="off">` : `<textarea id="${id}" data-draft placeholder="${ph}"></textarea>`);
+  return `<div class="pad"><h1>舞蹈比賽計分</h1>
+    ${old.length ? `<h2>繼續之前的比賽</h2>${old.map(o => btn('goto', esc(o.name), 'go', o.hash)).join('<p></p>')}<h2>建立新比賽</h2>` : ''}
+    ${f('name', '比賽名稱', '評審會在手機頂部看到')}
+    ${f('db', 'Firebase資料庫網址', '以https開頭，填一次就會記住')}
+    ${f('js', '評審', '每行一位', 'textarea', '評審A&#10;評審B&#10;評審C')}
+    ${f('ps', '選手', '每行一位。名字前面可以加號碼，不加就自動編號', 'textarea', '小明&#10;阿花&#10;或者：12 小明')}
+    <label>滿分</label><div class="seg">${[10, 100].map(x => btn('max', x + '分', '', x, `aria-pressed="${(ui.max || 10) === x}"`)).join('')}</div>
+    ${ui.err ? `<p class="warn" role="alert">${esc(ui.err)}</p>` : ''}<p></p>
+    ${btn('create', ui.busy ? '建立中…' : '建立比賽', 'go', '', ui.busy ? 'disabled' : '')}</div>`;
+}
+
+/* ---------- organiser ---------- */
+function host() {
+  const tabs = [['setup', '設定'], ['rank', '海選排名'], ['battle', '對戰']];
+  return top_('主辦') + `<nav class="seg">${tabs.map(([k, t]) => btn('tab', t, '', k, `aria-pressed="${ui.tab === k}"`)).join('')}</nav><div class="pad">` +
+    ({ setup: hostSetup, rank: hostRank, battle: hostBattle }[ui.tab])() + '</div>';
+}
+const link = me => location.href.split('#')[0] + `#${at.h}/${at.r}/${me}`;
+function qr(text) { const q = qrcode(0, 'M'); q.addData(text); q.make(); return `<div class="qr">${q.createSvgTag({ cellSize: 4, margin: 2, scalable: true })}</div>`; }
+function hostSetup() {
+  const js = L.judges(room), ps = L.players(room), locked = !!room.qual;
+  return `<h2>評審連結</h2><p class="dim">每人一條，不可共用。讓評審掃QR code，或者複製後傳給對方。</p>` +
+    js.map(j => `<div class="row"><span class="f">${esc(j.name)}</span>${btn('qr', 'QR', '', j.id)}${btn('copy', ui.copied === j.id ? '已複製' : '複製', '', j.id)}${locked ? '' : risky('delJudge', '刪除', j.id)}</div>${ui.qr === j.id ? qr(link(j.id)) : ''}`).join('') +
+    (ui.copyText ? `<p>無法自動複製，請長按選取：</p><textarea readonly>${esc(ui.copyText)}</textarea>` : '') +
+    (locked ? '<p class="dim">晉級名單已確定，評審和選手已鎖定。要改的話，先到「對戰」分頁退回海選。</p>' :
+      `<label for="nj">加評審</label><input id="nj" data-draft autocomplete="off"><p></p>${btn('addJudge', '加入評審')}`) +
+    `<h2>選手(${ps.length}位)</h2>` + (locked ? '' : `<label for="np">加選手<small>每行一位</small></label><textarea id="np" data-draft></textarea>${ui.err ? `<p class="warn" role="alert">${esc(ui.err)}</p>` : ''}<p></p>${btn('addPlayers', '加入選手')}`) +
+    ps.map(p => `<div class="row"><span class="n">${esc(p.no)}</span><span class="f">${esc(p.name)}</span>${locked ? '' : risky('delPlayer', '刪除', p.id)}</div>`).join('') +
+    `<h2>主辦連結</h2><p class="dim">存一條給自己，換手機也能接手。不要傳給評審。</p>${btn('copy', ui.copied === 'h' ? '已複製' : '複製主辦連結', '', 'h')} ${btn('home', '回到首頁')}`;
+}
+function hostRank() {
+  const rows = L.ranking(room), js = L.judges(room), size = room.cfg.size || 8, c = L.cut(rows, size);
+  const miss = js.map((j, i) => ({ name: j.name, n: rows.filter(r => r.scores[i] === undefined).length })).filter(x => x.n);
+  const locked = !!room.qual;
+  let out = `<div class="seg">${[8, 16].map(x => btn('size', x + '強', '', x, `aria-pressed="${size === x}" ${locked ? 'disabled' : ''}`)).join('')}</div>`;
+  if (locked) out += `<p><b>晉級名單已確定。</b></p>`;
+  else if (!js.length || rows.length < 2) out += '<p class="warn">至少要有1位評審和2位選手。</p>';
+  else if (miss.length) out += `<p class="warn">還欠分數：${miss.map(m => `${esc(m.name)}欠${m.n}個`).join('、')}</p>`;
+  else {
+    if (rows.length <= size) out += `<p>只有${rows.length}位選手，全部晉級，空位當輪空。</p>`;
+    if (c.tied.length) out += `<h2>同分，要選${c.need}位</h2><p>這${c.tied.length}位同樣是${c.tied[0].total}分。加賽後按晉級者的名字。</p><div class="chips">${c.tied.map(r => btn('tie', tag(r.id), ui.tie.includes(r.id) ? 'on' : '', r.id, `aria-pressed="${ui.tie.includes(r.id)}"`)).join('')}</div>`;
+    const ok = ui.tie.filter(id => c.tied.some(t => t.id === id)).length === c.need;
+    out += `<p></p>${btn('qual', '確定晉級名單', 'go', '', ok ? '' : 'disabled')}`;
+  }
+  out += rows.map((r, i) => (i === size ? `<div class="line">${size}強界線</div>` : '') +
+    `<div class="row"><span class="n">${r.missing ? '…' : r.rank}</span><span class="f">${tag(r.id)}<small>${r.scores.map(s => s ?? '未評').join(' + ')}</small></span><strong>${r.total}</strong></div>`).join('');
+  return out + `<p></p>${btn('copyAll', ui.copied === 'all' ? '已複製' : '複製全部結果')}`;
+}
+function hostBattle() {
+  if (!room.qual) return '<p>先在「海選排名」確定晉級名單。</p>';
+  const q = Object.values(room.qual), size = room.cfg.size || 8;
+  const back = `<h2>退回</h2><p class="dim">會清除對戰表和所有投票，海選分數保留。</p>${risky('unqual', '退回海選')}`;
+  if (!room.br) {
+    const s = ui.slots, left = q.filter(id => !s.includes(id));
+    return `<h2>排對戰表</h2><p>按名字，會依次填入下一個空位。按已填的位置可以取走。</p><div class="chips">${left.map(id => btn('fill', tag(id), '', id)).join('') || '全部排好了。'}</div><p></p>${btn('seed', '先按名次填好(第1對第' + size + ')')}` +
+      Array.from({ length: size / 2 }, (_, i) => `<div class="pair"><b>第${i + 1}場</b>${[0, 1].map(k => { const n = 2 * i + k, id = s[n]; return btn('take', id ? tag(id) : '空位', id ? 'ab'[k] : 'empty', n); }).join('')}</div>`).join('') +
+      (left.length ? '' : q.length < size ? '<p class="dim">空位當輪空，對手自動晉級。</p>' : '') +
+      btn('start', '開始對戰', 'go', '', left.length ? 'disabled' : '') + back;
+  }
+  const b = L.bracket(room), js = L.judges(room);
+  const side = (m, id, n) => `<div class="s ${m.winner && id ? (m.winner === id ? 'win' : 'lose') : ''}"><span>${id ? tag(id) : id === null ? '輪空' : '待定'}</span>${m.state === 'done' ? n + '票' : ''}</div>`;
+  return (b.champion ? `<div class="champ">冠軍<b>${tag(b.champion)}</b></div>` : '') +
+    b.rounds.map(r => `<h2>${r.name}</h2>` + r.matches.map(m => {
+      const now = b.current?.id === m.id;
+      const info = now ? `進行中${m.extra ? `，平手，加賽第${m.extra}次` : ''}。已投：${js.filter(j => m.votes[j.id]).map(j => esc(j.name)).join('、') || '未有'}` : { done: '完成', bye: '輪空', open: '等候', wait: '等候' }[m.state];
+      return `<div class="m ${now ? 'now' : ''}"><div class="t"><span>${m.title}，${info}</span>${m.state === 'done' || (now && (m.extra || Object.keys(m.votes).length)) ? risky('reset', '重投', m.id) : ''}</div>${side(m, m.a, m.va)}${side(m, m.b, m.vb)}</div>`;
+    }).join('')).join('') + btn('copyAll', ui.copied === 'all' ? '已複製' : '複製全部結果') + back;
+}
+function resultText() {
+  const js = L.judges(room), b = L.bracket(room), t = id => id ? `${P(id).no} ${P(id).name}` : '輪空';
+  let s = `${room.cfg.name}\n\n海選(${js.map(j => j.name).join(' + ')})\n` + L.ranking(room).map(r => `${r.rank}. ${t(r.id)}：${r.scores.map(x => x ?? '未評').join(' + ')} = ${r.total}`).join('\n');
+  if (b) s += '\n' + b.rounds.map(r => `\n${r.name}\n` + r.matches.map(m => m.state === 'done' ? `${t(m.a)} ${m.va}:${m.vb} ${t(m.b)}，勝：${t(m.winner)}` : `${m.a === undefined ? '待定' : t(m.a)} 對 ${m.b === undefined ? '待定' : t(m.b)}`).join('\n')).join('\n') + (b.champion ? `\n\n冠軍：${t(b.champion)}` : '');
+  return s;
+}
+
+/* ---------- judge ---------- */
+function judge() {
+  const me = room.cfg.judges[at.me], head = top_('評審：' + me);
+  if (room.br) return head + judgeBattle();
+  if (room.qual) return head + `<div class="pad"><h1>晉級名單</h1><p>等主辦排好對戰表，這裡會自動跳到投票。</p>${Object.values(room.qual).map(id => `<div class="row">${tag(id)}</div>`).join('')}</div>`;
+  const ps = L.players(room), mine = room.s?.[at.me] || {}, done = ps.filter(p => mine[p.id] !== undefined).length, max = room.cfg.max || 10;
+  if (!ps.length) return head + '<p class="pad">主辦還沒有加入選手。</p>';
+  if (!ps.some(p => p.id === ui.sel)) { ui.sel = (ps.find(p => mine[p.id] === undefined) || ps[0]).id; ui.entry = null; }
+  const p = P(ui.sel), has = mine[ui.sel];
+  return head + `<div class="who"><i>${esc(p.no)}</i><span>${esc(p.name)}</span><output>${esc(ui.entry ?? has ?? '–')}</output></div>
+    <div class="keys">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '.', 0].map(k => btn('key', k, '', k, k === '.' ? 'aria-label="小數點"' : '')).join('')}${btn('key', '⌫', '', 'x', 'aria-label="刪除"')}</div>
+    <div class="pad">${btn('save', done === ps.length && ui.entry === null ? '全部評完了' : '儲存，下一位', 'go', '', ui.entry === null || !/\d/.test(ui.entry) ? 'disabled' : '')}
+    <p class="${ui.err ? 'warn' : 'dim'}" role="status">${ui.err ? esc(ui.err) : `已評${done}/${ps.length}位，滿分${max}。按下面的名字可以改分。`}</p>
+    <div class="list">${ps.map(q => btn('sel', `<span class="n">${esc(q.no)}</span><span class="f">${esc(q.name)}</span><strong>${mine[q.id] ?? '未評'}</strong>`, q.id === ui.sel ? 'on' : '', q.id)).join('')}</div></div>`;
+}
+function judgeBattle() {
+  const b = L.bracket(room), m = b.current, l = b.last;
+  const last = l ? `<div class="last">上一場：<b>${tag(l.winner)}</b>勝，${Math.max(l.va, l.vb)}比${Math.min(l.va, l.vb)}</div>` : '';
+  if (!m) return b.champion ? `<div class="champ">冠軍<b>${tag(b.champion)}</b></div>` + last : last;
+  const key = m.id + '/' + m.k;
+  if (ui.mkey !== key) { ui.mkey = key; ui.pick = null; ui.since = Date.now(); }
+  const voted = m.votes[at.me], pick = voted || ui.pick, n = Object.keys(m.votes).length;
+  const side = (id, c) => btn('pick', `<small>${esc(P(id).no)}</small>${esc(P(id).name)}`, `${c} ${pick ? (pick === id ? 'pick' : 'off') : ''}`, id, `aria-pressed="${pick === id}" ${voted ? 'disabled' : ''}`);
+  return last + `<div class="pad"><h2>${m.title}${m.extra ? `，平手加賽第${m.extra}次` : ''}</h2></div><div class="vs">${side(m.a, 'a')}${side(m.b, 'b')}</div><div class="pad">` +
+    (voted ? `<p><b>已投${esc(P(voted).name)}。</b>等其他評審，${n}/${L.judges(room).length}。投錯了請找主辦按「重投」。</p>` : btn('vote', ui.pick ? `確定選${esc(P(ui.pick).name)}` : '按贏家的名字', 'go', '', ui.pick ? '' : 'disabled')) + '</div>';
+}
+
+/* ---------- buttons ---------- */
+const val = id => (document.getElementById(id)?.value || '').trim();
+const unlocked = () => !room.qual;
+async function copy(text, mark) {
+  try { await navigator.clipboard.writeText(text); ui.copied = mark; ui.copyText = ''; } catch { ui.copyText = text; ui.tab = 'setup'; }
+  draw(true); setTimeout(() => { ui.copied = ''; draw(); }, 2000);
+}
+const newId = (ids) => Math.max(0, ...ids.map(i => parseInt(i.slice(1), 10))) + 1;
+const act = {
+  goto(h) { location.hash = h; }, home() { location.hash = ''; },
+  max(x) { ui.max = +x; },
+  async create() {
+    if (ui.busy) return;
+    const h = val('db').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase(), names = val('js').split(/\r?\n/).map(x => x.trim().slice(0, 30)).filter(Boolean);
+    const { players, clash } = L.parsePlayers(val('ps'), []);
+    ui.err = !val('name') ? '請填比賽名稱。' : !okHost(h) ? '資料庫網址不對，應該以firebasedatabase.app或firebaseio.com結尾。' : !names.length ? '至少填1位評審。' : clash.length ? `選手號碼重複：${clash.join('、')}` : '';
+    if (ui.err) return;
+    const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789', r = [...crypto.getRandomValues(new Uint8Array(24))].map(x => abc[x % abc.length]).join('');
+    const cfg = { name: val('name').slice(0, 60), size: Object.keys(players).length >= 32 ? 16 : 8, max: ui.max || 10, judges: Object.fromEntries(names.map((n, i) => ['j' + (i + 1), n])) };
+    ui.busy = true; draw(true);
+    try {
+      const res = await fetch(roomUrl(h, r), { method: 'PATCH', body: JSON.stringify({ cfg, p: players }) });
+      if (!res.ok) throw Object.assign(new Error(), { status: res.status });
+      const hash = `#${h}/${r}/h`;
+      store.set('db', 'https://' + h); store.set('mine', [{ name: cfg.name, hash }, ...store.get('mine', [])].slice(0, 5));
+      location.hash = hash;
+    } catch (e) { ui.err = e.status === 401 || e.status === 403 ? '資料庫拒絕寫入。請檢查「規則」分頁有沒有貼好並按「發布」。' : '連不上資料庫，請檢查網址和網絡。'; }
+    ui.busy = false;
+  },
+  tab(t) { ui.tab = t; ui.err = ''; scrollTo(0, 0); },
+  qr(id) { ui.qr = ui.qr === id ? '' : id; },
+  copy(id) { copy(link(id), id); }, copyAll() { copy(resultText(), 'all'); },
+  addJudge() { const n = val('nj').slice(0, 30); if (!n || !unlocked()) return; ui.draft.nj = ''; write({ ['cfg/judges/j' + newId([...Object.keys(room.cfg.judges || {}), ...Object.keys(room.s || {})])]: n }); },
+  delJudge(id) { if (unlocked()) write({ ['cfg/judges/' + id]: null }); },
+  addPlayers() {
+    if (!unlocked()) return;
+    const { players, clash } = L.parsePlayers(val('np'), L.players(room));
+    ui.err = clash.length ? `這些號碼已有人用，沒有加入：${clash.join('、')}` : '';
+    ui.draft.np = ''; const up = {};
+    for (const [id, p] of Object.entries(players)) up['p/' + id] = p;
+    if (Object.keys(up).length) write(up);
+  },
+  delPlayer(id) {
+    if (!unlocked()) return; const up = { ['p/' + id]: null };
+    Object.keys(room.s || {}).forEach(j => { if (room.s[j][id] !== undefined) up[`s/${j}/${id}`] = null; }); write(up);
+  },
+  size(x) { if (unlocked()) { ui.tie = []; write({ 'cfg/size': +x }); } },
+  tie(id) { ui.tie = ui.tie.includes(id) ? ui.tie.filter(x => x !== id) : [...ui.tie, id]; },
+  qual() {
+    const rows = L.ranking(room), c = L.cut(rows, room.cfg.size || 8), t = c.tied.filter(r => ui.tie.includes(r.id));
+    if (room.qual || rows.some(r => r.missing) || t.length !== c.need) return;
+    ui.slots = []; ui.tab = 'battle'; scrollTo(0, 0);
+    write({ qual: Object.fromEntries([...c.sure, ...t].map((r, i) => ['q' + String(i).padStart(2, '0'), r.id])) });
+  },
+  fill(id) { const n = room.cfg.size || 8; for (let i = 0; i < n; i++) if (!ui.slots[i]) { ui.slots[i] = id; break; } },
+  seed() { const q = Object.values(room.qual); ui.slots = L.seedOrder(room.cfg.size || 8).map(n => q[n - 1]); },
+  take(n) { ui.slots[+n] = undefined; },
+  start() {
+    const q = Object.values(room.qual || {}), size = room.cfg.size || 8;
+    if (room.br || !q.every(id => ui.slots.includes(id))) return;
+    const slots = {}; ui.slots.forEach((id, i) => { if (id) slots['s' + i] = id; }); write({ br: { size, slots } });
+  },
+  reset(id) { write(L.resetPaths(room, id)); },
+  unqual() { ui.slots = []; ui.tie = []; write({ qual: null, br: null, v: null, rst: null }); },
+  sel(id) { ui.sel = id; ui.entry = null; ui.err = ''; scrollTo(0, 0); },
+  key(k) {
+    const max = room.cfg.max || 10; let e = ui.entry ?? ''; ui.err = '';
+    if (k === 'x') { e = ui.entry === null ? '' : e.slice(0, -1); ui.entry = e; return; }
+    if (k === '.') { if (e.includes('.')) return; e = (e || '0') + '.'; } else e = (e === '0' ? '' : e) + k;
+    if (/\.\d{3}/.test(e)) { ui.err = '最多2位小數。'; return; }
+    if (parseFloat(e) > max) { ui.err = `最高${max}分。`; return; }
+    ui.entry = e;
+  },
+  save() {
+    const v = parseFloat(ui.entry); if (!Number.isFinite(v) || room.qual) return;
+    const id = ui.sel, ps = L.players(room), i = ps.findIndex(p => p.id === id), mine = { ...room.s?.[at.me], [id]: v };
+    const next = [...ps.slice(i + 1), ...ps.slice(0, i)].find(p => mine[p.id] === undefined);
+    ui.entry = null; if (next) ui.sel = next.id;
+    write({ [`s/${at.me}/${id}`]: v });
+  },
+  // A tap just after the match changes was meant for the previous one, so ignore it.
+  pick(id) { if (Date.now() - ui.since > 600) ui.pick = id; },
+  vote() {
+    const m = L.bracket(room)?.current; if (!m || m.id + '/' + m.k !== ui.mkey || m.votes[at.me] || ![m.a, m.b].includes(ui.pick)) return;
+    write({ [`v/${m.id}/r${m.k}/${at.me}`]: ui.pick });
+  }
+};
+let armTimer = 0;
+app.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-act]'); if (!b || b.disabled) return;
+  held = false; awake();
+  const { act: a, arg, do: go } = b.dataset;
+  if (a === 'arm') {
+    clearTimeout(armTimer);
+    if (ui.arm === go + arg) { ui.arm = ''; act[go](arg); }
+    else { ui.arm = go + arg; armTimer = setTimeout(() => { ui.arm = ''; draw(); }, 4000); }
+  } else { ui.arm = ''; await act[a](arg); }
+  draw(true);
+});
+
+/* ---------- start ---------- */
+function route() {
+  if (es) { es.close(); es = null; }
+  const [h, r, me] = decodeURIComponent(location.hash.slice(1)).split('/');
+  at = null; shown = '';
+  if (okHost(h || '') && /^[A-Za-z0-9]{20,}$/.test(r || '') && /^(h|j\d+)$/.test(me || '')) open_(h, r, me);
+  else ui = { draft: { db: store.get('db', '') } };
+  draw(true);
+}
+addEventListener('hashchange', route);
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+route(); awake();
