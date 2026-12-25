@@ -138,7 +138,9 @@ function create() {
   const mine = store.get('mine', []), old = [...mine, ...(ui.cloudRooms || []).filter(c => !mine.some(m => m.hash === c.hash))].slice(0, 10);
   const f = (id, label, hint, tagName = 'input', ph = '') => `<label for="${id}">${label}<small>${hint}</small></label>` +
     (tagName === 'input' ? `<input id="${id}" data-draft placeholder="${ph}" autocomplete="off">` : `<textarea id="${id}" data-draft placeholder="${ph}"></textarea>`);
-  return `<div class="pad"><h1>舞蹈比賽計分</h1>
+  // The brand disc: eight beats around a pink record.
+  const ticks = Array.from({ length: 8 }, (_, i) => `<line x1="66" y1="4" x2="66" y2="14" transform="rotate(${i * 45} 66 66)" stroke="var(--matcha)" stroke-width="7" stroke-linecap="round"/>`).join('');
+  return `<div class="hero"><h1><span>舞蹈比賽</span><span>計分</span></h1><svg viewBox="0 0 132 132" aria-hidden="true">${ticks}<circle cx="66" cy="66" r="44" fill="var(--pink)"/><text x="66" y="81">8</text></svg></div><div class="pad">
     ${old.length ? `<h2>繼續之前的比賽</h2>${old.map(o => btn('goto', esc(o.name), 'go', o.hash)).join('<p></p>')}<h2>建立新比賽</h2>` : ''}
     ${f('name', '比賽名稱', '評審會在手機頂部看到')}
     ${inClaude ? '' : f('db', 'Firebase資料庫網址(可以不填)', '不填：這一部手機輸入所有評審的分數。填了：每位評審用自己手機')}
@@ -192,7 +194,7 @@ function oneVote(m, js) {
   const key = m.id + '/' + m.k; if (ui.mkey !== key) { ui.mkey = key; ui.votes = {}; }
   const n = js.filter(j => ui.votes[j.id]).length;
   return `<h2>${m.title}${m.extra ? `，平手加賽第${m.extra}次` : ''}</h2>` + js.map(j => `<p class="jn">${esc(j.name)}選：</p><div class="two">${[[m.a, 'a'], [m.b, 'b']].map(([id, c]) => btn('mark', tag(id), `${c} ${ui.votes[j.id] ? (ui.votes[j.id] === id ? 'pick' : 'off') : ''}`, j.id + '/' + id, `aria-pressed="${ui.votes[j.id] === id}"`)).join('')}</div>`).join('') +
-    `<p></p>${btn('decide', n < js.length ? `已選${n}/${js.length}位評審` : '確定這場結果', 'go', '', n < js.length ? 'disabled' : '')}`;
+    `<p></p>${btn('decide', n < js.length ? `已選${n}/${js.length}位評審` : '確定這場結果', 'go sure', '', n < js.length ? 'disabled' : '')}`;
 }
 function hostRank() {
   const rows = L.ranking(room), js = L.judges(room), size = room.cfg.size || 8, c = L.cut(rows, size);
@@ -264,7 +266,7 @@ function judgeBattle() {
   const voted = m.votes[at.me], pick = voted || ui.pick, n = Object.keys(m.votes).length;
   const side = (id, c) => btn('pick', `<small>${esc(P(id).no)}</small>${esc(P(id).name)}`, `${c} ${pick ? (pick === id ? 'pick' : 'off') : ''}`, id, `aria-pressed="${pick === id}" ${voted ? 'disabled' : ''}`);
   return last + `<div class="pad"><h2>${m.title}${m.extra ? `，平手加賽第${m.extra}次` : ''}</h2></div><div class="vs">${side(m.a, 'a')}${side(m.b, 'b')}</div><div class="pad">` +
-    (voted ? `<p><b>已投${esc(P(voted).name)}。</b>等其他評審，${n}/${L.judges(room).length}。投錯了請找主辦按「重投」。</p>` : btn('vote', ui.pick ? `確定選${esc(P(ui.pick).name)}` : '按贏家的名字', 'go', '', ui.pick ? '' : 'disabled')) + '</div>';
+    (voted ? `<p><b>已投${esc(P(voted).name)}。</b>等其他評審，${n}/${L.judges(room).length}。投錯了請找主辦按「重投」。</p>` : btn('vote', ui.pick ? `確定選${esc(P(ui.pick).name)}` : '按贏家的名字', 'go sure', '', ui.pick ? '' : 'disabled')) + '</div>';
 }
 
 /* ---------- buttons ---------- */
