@@ -24,7 +24,7 @@ input,textarea{width:100%;font-size:16px;padding:12px;border:1.5px solid var(--l
 textarea{min-height:110px;resize:vertical}
 .seg{display:flex;gap:6px;background:var(--soft);padding:4px;border-radius:6px}
 .seg button{flex:1;background:none;padding:6px}.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
-nav.seg{margin:0 16px 8px;position:sticky;top:6px;z-index:2}
+nav.seg{margin:0 16px 8px;position:sticky;top:0;z-index:2;box-shadow:0 0 0 6px var(--bg)}
 .row{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
 .row .n{width:38px;font-weight:800;font-variant-numeric:tabular-nums;flex:none}.row .f{flex:1}.row small{display:block;color:var(--dim)}
 .row strong{font-size:20px;font-variant-numeric:tabular-nums}

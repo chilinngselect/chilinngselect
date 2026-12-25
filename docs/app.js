@@ -27,6 +27,7 @@ function open_(h, r, me) {
   const saved = store.get(at.key, {});
   base = saved.base || null; pending = saved.pending || {}; loaded = false; cloudOk = false; cloudOn = false; sendErr = '';
   ui = { tab: h === 'local' && room0(saved) ? 'score' : 'setup', votes: {}, order: 'player', entry: null, sel: null, slots: [], tie: [], draft: {} };
+  ui.slots = store.get('slots/' + r, []);
   merge(); connect(); flush();
 }
 const room0 = saved => !!(saved.base?.cfg || saved.pending?.cfg);
@@ -93,7 +94,7 @@ async function flush() {
   if (Object.keys(pending).length) retry = setTimeout(flush, sendErr ? (at?.one ? 5000 : 2000) : 0);
 }
 let lock = null;
-async function awake() { try { lock = await navigator.wakeLock?.request('screen'); } catch { lock = null; } }
+async function awake() { if (lock && !lock.released) return; try { lock = await navigator.wakeLock?.request('screen'); } catch { lock = null; } }
 
 /* ---------- drawing ---------- */
 // Never redraw while a finger is down or someone is typing: it would swallow the tap or break 中文 input.
@@ -146,7 +147,7 @@ function create() {
     ${f('ps', '選手', '每行一位。名字前面可以加號碼，不加就自動編號', 'textarea', '小明&#10;阿花&#10;或者：12 小明')}
     <label>滿分</label><div class="seg">${[10, 100].map(x => btn('max', x + '分', '', x, `aria-pressed="${(ui.max || 10) === x}"`)).join('')}</div>
     ${ui.err ? `<p class="warn" role="alert">${esc(ui.err)}</p>` : ''}<p></p>
-    ${btn('create', ui.busy ? '建立中…' : '建立比賽', 'go', '', ui.busy ? 'disabled' : '')}</div>`;
+    ${btn('demo', '先用示範資料試一次')}<p></p>${btn('create', ui.busy ? '建立中…' : '建立比賽', 'go', '', ui.busy ? 'disabled' : '')}</div>`;
 }
 
 /* ---------- organiser ---------- */
@@ -157,15 +158,16 @@ function host() {
 }
 const link = me => location.href.split('#')[0] + `#${at.h}/${at.r}/${me}`;
 function qr(text) { const q = qrcode(0, 'M'); q.addData(text); q.make(); return `<div class="qr">${q.createSvgTag({ cellSize: 4, margin: 2, scalable: true })}</div>`; }
+const renameRow = (id, name) => `<div class="row"><span class="f"><input id="rn" value="${esc(name)}" aria-label="新名字" autocomplete="off"></span>${btn('rename', '儲存', '', id)}${btn('ren', '取消', '', '')}</div>`;
 function hostSetup() {
   const js = L.judges(room), ps = L.players(room), locked = !!room.qual;
   return (at.one ? '<h2>評審</h2>' : `<h2>評審連結</h2><p class="dim">每人一條，不可共用。讓評審掃QR code，或者複製後傳給對方。</p>`) +
-    js.map(j => `<div class="row"><span class="f">${esc(j.name)}</span>${at.one ? '' : btn('qr', 'QR', '', j.id) + btn('copy', ui.copied === j.id ? '已複製' : '複製', '', j.id)}${locked ? '' : risky('delJudge', '刪除', j.id)}</div>${ui.qr === j.id ? qr(link(j.id)) : ''}`).join('') +
+    js.map(j => `${ui.ren === j.id ? renameRow(j.id, j.name) : `<div class="row"><span class="f">${esc(j.name)}</span>${btn('ren', '改名', '', j.id)}${at.one ? '' : btn('qr', 'QR', '', j.id) + btn('copy', ui.copied === j.id ? '已複製' : '複製', '', j.id)}${locked ? '' : risky('delJudge', '刪除', j.id)}</div>`}${ui.qr === j.id ? qr(link(j.id)) : ''}`).join('') +
     (ui.copyText ? `<p>無法自動複製，請長按選取：</p><textarea readonly>${esc(ui.copyText)}</textarea>` : '') +
     (locked ? '<p class="dim">晉級名單已確定，評審和選手已鎖定。要改的話，先到「對戰」分頁退回海選。</p>' :
       `<label for="nj">加評審</label><input id="nj" data-draft autocomplete="off"><p></p>${btn('addJudge', '加入評審')}`) +
     `<h2>選手(${ps.length}位)</h2>` + (locked ? '' : `<label for="np">加選手<small>每行一位</small></label><textarea id="np" data-draft></textarea>${ui.err ? `<p class="warn" role="alert">${esc(ui.err)}</p>` : ''}<p></p>${btn('addPlayers', '加入選手')}`) +
-    ps.map(p => `<div class="row"><span class="n">${esc(p.no)}</span><span class="f">${esc(p.name)}</span>${locked ? '' : risky('delPlayer', '刪除', p.id)}</div>`).join('') +
+    ps.map(p => ui.ren === p.id ? renameRow(p.id, p.name) : `<div class="row"><span class="n">${esc(p.no)}</span><span class="f">${esc(p.name)}</span>${btn('ren', '改名', '', p.id)}${locked ? '' : risky('delPlayer', '刪除', p.id)}</div>`).join('') +
     (at.one ? `<p></p>${btn('home', '回到首頁')}` : `<h2>主辦連結</h2><p class="dim">存一條給自己，換手機也能接手。不要傳給評審。</p>${btn('copy', ui.copied === 'h' ? '已複製' : '複製主辦連結', '', 'h')} ${btn('home', '回到首頁')}`);
 }
 // One phone: a score box per judge for each contestant.
@@ -278,6 +280,15 @@ const newId = (ids) => Math.max(0, ...ids.map(i => parseInt(i.slice(1), 10))) + 
 const remember = (name, hash) => store.set('mine', [{ name, hash }, ...store.get('mine', [])].slice(0, 10));
 // Inside Claude the address bar cannot carry the room, so remember it instead.
 function go(hash) { if (inClaude) { store.set('last', hash); route(); } else if (location.hash === hash) route(); else { location.hash = hash; if (hash.startsWith('#local')) route(); } }
+function newRoom() {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  return [...crypto.getRandomValues(new Uint8Array(24))].map(x => abc[x % abc.length]).join('');
+}
+function begin(r, first) {
+  store.set(`room/${r}/h`, { base: {}, pending: first });
+  remember(first.cfg.name, `#local/${r}/h`); go(`#local/${r}/h`);
+  if (!room.cfg) write(first);
+}
 const act = {
   goto(h) { go(h); }, home() { go(''); },
   max(x) { ui.max = +x; },
@@ -287,28 +298,33 @@ const act = {
     const { players, clash } = L.parsePlayers(val('ps'), []);
     ui.err = !val('name') ? '請填比賽名稱。' : !okHost(h) ? '資料庫網址不對，應該以firebasedatabase.app或firebaseio.com結尾。' : !names.length ? '至少填1位評審。' : clash.length ? `選手號碼重複：${clash.join('、')}` : '';
     if (ui.err) return;
-    const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789', r = [...crypto.getRandomValues(new Uint8Array(24))].map(x => abc[x % abc.length]).join('');
+    const r = newRoom();
     const cfg = { name: val('name').slice(0, 60), size: Object.keys(players).length >= 32 ? 16 : 8, max: ui.max || 10, judges: Object.fromEntries(names.map((n, i) => ['j' + (i + 1), n])) };
-    if (h === 'local') {
-      store.set(`room/${r}/h`, { base: {}, pending: { cfg, p: players } });
-      const first = { cfg, p: players };
-      remember(cfg.name, `#local/${r}/h`); store.set('draft', {}); ui.draft = {}; go(`#local/${r}/h`);
-      if (!room.cfg) write(first);
-      return;
-    }
+    if (h === 'local') { store.set('draft', {}); ui.draft = {}; begin(r, { cfg, p: players }); return; }
     ui.busy = true; draw(true);
     try {
       const res = await fetch(roomUrl(h, r), { method: 'PATCH', body: JSON.stringify({ cfg, p: players }) });
       if (!res.ok) throw Object.assign(new Error(), { status: res.status });
       const hash = `#${h}/${r}/h`;
-      store.set('db', 'https://' + h); remember(cfg.name, hash);
+      store.set('db', 'https://' + h); remember(cfg.name, hash); store.set('draft', {});
       location.hash = hash;
     } catch (e) { ui.err = e.status === 401 || e.status === 403 ? '資料庫拒絕寫入。請檢查「規則」分頁有沒有貼好並按「發布」。' : '連不上資料庫，請檢查網址和網絡。'; }
     ui.busy = false;
   },
+  // A made-up event with one contestant left to score, so the whole flow can be tried in half a minute.
+  demo() {
+    const r = newRoom(), names = ['小明', '阿花', '小傑', '阿樂', '小雨', '阿豪', '小美', '阿力', '小天', '阿晴'];
+    const p = Object.fromEntries(names.map((name, i) => ['p' + (i + 1), { no: i + 1, name }])), base10 = [8.5, 9, 7.5, 8, 6.5, 9.5, 7, 8, 6];
+    const s = Object.fromEntries([0, 0.5, -0.5].map((d, j) => ['j' + (j + 1), Object.fromEntries(base10.map((v, i) => ['p' + (i + 1), v + d]))]));
+    begin(r, { cfg: { name: '示範比賽', size: 8, max: 10, judges: { j1: '評審A', j2: '評審B', j3: '評審C' } }, p, s });
+  },
   tab(t) { ui.tab = t; ui.err = ''; scrollTo(0, 0); },
   qr(id) { ui.qr = ui.qr === id ? '' : id; },
   copy(id) { copy(link(id), id); }, copyAll() { copy(resultText(), 'all'); },
+  ren(id) { ui.ren = id; }, rename(id) {
+    const n = val('rn').slice(0, id[0] === 'j' ? 30 : 40); ui.ren = ''; if (!n) return;
+    if (id[0] === 'j' ? room.cfg.judges?.[id] : room.p?.[id]) write({ [id[0] === 'j' ? 'cfg/judges/' + id : `p/${id}/name`]: n });
+  },
   addJudge() { const n = val('nj').slice(0, 30); if (!n || !unlocked()) return; ui.draft.nj = ''; write({ ['cfg/judges/j' + newId([...Object.keys(room.cfg.judges || {}), ...Object.keys(room.s || {})])]: n }); },
   delJudge(id) { if (unlocked()) write({ ['cfg/judges/' + id]: null }); },
   addPlayers() {
@@ -337,7 +353,7 @@ const act = {
   start() {
     const q = Object.values(room.qual || {}), size = room.cfg.size || 8;
     if (room.br || !q.every(id => ui.slots.includes(id))) return;
-    const slots = {}; ui.slots.forEach((id, i) => { if (id) slots['s' + i] = id; }); write({ br: { size, slots } });
+    const slots = {}; ui.slots.forEach((id, i) => { if (id) slots['s' + i] = id; }); write({ br: { size, slots } }); scrollTo(0, 0);
   },
   reset(id) { write(L.resetPaths(room, id)); },
   unqual() { ui.slots = []; ui.tie = []; write({ qual: null, br: null, v: null, rst: null }); },
@@ -391,6 +407,7 @@ app.addEventListener('click', async e => {
     if (ui.arm === go + arg) { ui.arm = ''; act[go](arg); }
     else { ui.arm = go + arg; armTimer = setTimeout(() => { ui.arm = ''; draw(); }, 4000); }
   } else { ui.arm = ''; await act[a](arg); }
+  if (at && ['fill', 'take', 'seed', 'start', 'qual'].includes(a)) store.set('slots/' + at.r, ui.slots);
   draw(true);
 });
 
@@ -409,5 +426,9 @@ function route() {
   draw(true);
 }
 addEventListener('hashchange', route);
-if (!inClaude && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!inClaude && 'serviceWorker' in navigator && isSecureContext) {
+  // Save every file once, so the very next visit already works without signal.
+  navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => caches.open('battle'))
+    .then(c => c.addAll(['./', 'style.css', 'logic.js', 'qrcode.js', 'app.js', 'heavy.woff2', 'serif.woff2'].map(f => new URL(f, location.href.split('#')[0]).href))).catch(() => {});
+}
 route(); awake();
