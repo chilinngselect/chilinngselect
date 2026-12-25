@@ -101,7 +101,7 @@ let held = false, due = 0, shown = '';
 const typing = () => /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName) && app.contains(document.activeElement);
 function draw(force) {
   if (!force && (held || typing())) { clearTimeout(due); due = setTimeout(draw, 250); return; }
-  const html = view();
+  const html = view() + (at ? '<div class="foot">@chilinng.select</div>' : '');
   if (html === shown) return;
   shown = html; app.innerHTML = html;
   app.querySelectorAll('[data-draft]').forEach(e => { e.value = ui.draft[e.id] ?? e.value; });
@@ -138,9 +138,7 @@ function create() {
   const mine = store.get('mine', []), old = [...mine, ...(ui.cloudRooms || []).filter(c => !mine.some(m => m.hash === c.hash))].slice(0, 10);
   const f = (id, label, hint, tagName = 'input', ph = '') => `<label for="${id}">${label}<small>${hint}</small></label>` +
     (tagName === 'input' ? `<input id="${id}" data-draft placeholder="${ph}" autocomplete="off">` : `<textarea id="${id}" data-draft placeholder="${ph}"></textarea>`);
-  // The brand disc: eight beats around a pink record.
-  const ticks = Array.from({ length: 8 }, (_, i) => `<line x1="66" y1="4" x2="66" y2="14" transform="rotate(${i * 45} 66 66)" stroke="var(--matcha)" stroke-width="7" stroke-linecap="round"/>`).join('');
-  return `<div class="hero"><h1><span>舞蹈比賽</span><span>計分</span></h1><svg viewBox="0 0 132 132" aria-hidden="true">${ticks}<circle cx="66" cy="66" r="44" fill="var(--pink)"/><text x="66" y="81">8</text></svg></div><div class="pad">
+  return `<div class="top"><h1>舞蹈比賽<em>即時計分</em></h1><p>由海選到冠軍 分數打完就有結果</p></div><div class="foot">@chilinng.select</div><div class="pad">
     ${old.length ? `<h2>繼續之前的比賽</h2>${old.map(o => btn('goto', esc(o.name), 'go', o.hash)).join('<p></p>')}<h2>建立新比賽</h2>` : ''}
     ${f('name', '比賽名稱', '評審會在手機頂部看到')}
     ${inClaude ? '' : f('db', 'Firebase資料庫網址(可以不填)', '不填：這一部手機輸入所有評審的分數。填了：每位評審用自己手機')}
@@ -227,7 +225,7 @@ function hostBattle() {
   }
   const b = L.bracket(room), js = L.judges(room);
   const side = (m, id, n) => `<div class="s ${m.winner && id ? (m.winner === id ? 'win' : 'lose') : ''}"><span>${id ? tag(id) : id === null ? '輪空' : '待定'}</span>${m.state === 'done' ? n + '票' : ''}</div>`;
-  return (b.champion ? `<div class="champ">冠軍<b>${tag(b.champion)}</b></div>` : '') +
+  return (b.champion ? `<div class="champ"><span>冠軍</span><b>${tag(b.champion)}</b></div>` : '') +
     (at.one && b.current ? oneVote(b.current, js) : '') +
     b.rounds.map(r => `<h2>${r.name}</h2>` + r.matches.map(m => {
       const now = b.current?.id === m.id;
@@ -260,7 +258,7 @@ function judge() {
 function judgeBattle() {
   const b = L.bracket(room), m = b.current, l = b.last;
   const last = l ? `<div class="last">上一場：<b>${tag(l.winner)}</b>勝，${Math.max(l.va, l.vb)}比${Math.min(l.va, l.vb)}</div>` : '';
-  if (!m) return b.champion ? `<div class="champ">冠軍<b>${tag(b.champion)}</b></div>` + last : last;
+  if (!m) return b.champion ? `<div class="champ"><span>冠軍</span><b>${tag(b.champion)}</b></div>` + last : last;
   const key = m.id + '/' + m.k;
   if (ui.mkey !== key) { ui.mkey = key; ui.pick = null; ui.since = Date.now(); }
   const voted = m.votes[at.me], pick = voted || ui.pick, n = Object.keys(m.votes).length;
