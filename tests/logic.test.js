@@ -62,3 +62,6 @@ test('seeding pairs 1 with last and keeps 1 and 2 in opposite halves', () => {
   for (let i = 0; i < 16; i += 2) assert.equal(o[i] + o[i + 1], 17);
   assert.ok(o.indexOf(1) < 8 && o.indexOf(2) >= 8);
 });
+test('anything that is not a number is treated as a missing score', () => {
+  const room = mk(1, [[5]]); room.s.j1.p1 = '<img>'; const r = L.ranking(room)[0]; assert.equal(r.missing, 1); assert.equal(r.scores[0], undefined); assert.equal(r.total, 0);
+});

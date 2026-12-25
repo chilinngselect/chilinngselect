@@ -43,8 +43,8 @@ async function connectOne() {
   unsub = db.doc('rooms/' + here.r).onSnapshot(s => {
     if (here !== at || s.metadata.fromCache || s.metadata.hasPendingWrites) return;
     if (s.exists && !sending) base = s.data();
-    cloudOk = loaded = true; merge(); keep(); draw(); flush();
-  }, () => { if (here === at) { cloudOk = false; loaded = true; sendErr = '備份中斷'; draw(); } });
+    cloudOk = loaded = true; sendErr = ''; merge(); keep(); draw(); flush();
+  }, () => { if (here === at) { cloudOk = false; loaded = true; sendErr = '備份中斷'; draw(); setTimeout(() => { if (here === at) { unsub = null; connectOne(); } }, 8000); } });
 }
 function connect() {
   if (at.one) { if (!unsub) connectOne(); return; }
@@ -75,7 +75,7 @@ async function flush() {
   sending = true; clearTimeout(retry);
   const here = at, sent = { ...pending };
   try {
-    if (here.one) { if (cloudOn) await (await cloud()).doc('rooms/' + here.r).set(room); }
+    if (here.one) { if (cloudOn) await Promise.race([(await cloud()).doc('rooms/' + here.r).set(room), new Promise((_, no) => setTimeout(no, 12000, new Error('slow')))]); }
     else {
     const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 10000);
     const res = await fetch(roomUrl(here.h, here.r), { method: 'PATCH', body: JSON.stringify(sent), signal: stop.signal });
@@ -114,6 +114,9 @@ app.addEventListener('input', e => { if (e.target.dataset.draft !== undefined) {
 const btn = (act, text, cls = '', arg = '', extra = '') => `<button class="${cls}" data-act="${act}" data-arg="${esc(arg)}" ${extra}>${text}</button>`;
 // Risky buttons need a second tap within 4 seconds.
 const risky = (act, text, arg = '', cls = '') => { const on = ui.arm === act + arg; return btn('arm', on ? '再按一次確定' : text, on ? cls + ' arm' : cls, arg, `data-do="${act}"`); };
+// Shared data is only trusted after checking: anyone holding a link could write to it.
+const numOr = v => typeof v === 'number' ? v : undefined;
+const maxOf = () => room.cfg.max === 100 ? 100 : 10, sizeOf = () => room.cfg.size === 16 ? 16 : 8;
 const P = id => room.p?.[id] || { no: '', name: '(已刪除)' };
 const tag = id => { const p = P(id); return `${esc(p.no)} ${esc(p.name)}`; };
 function top_(sub) {
@@ -135,19 +138,26 @@ function view() {
   return judge();
 }
 
+const RULES = '{"rules":{"rooms":{"$room":{".read":"$room.length >= 20",".write":"$room.length >= 20"}}}}';
+const dbHelp = `<details><summary>怎樣拿到這條網址(免費，只做一次)</summary><ol>
+<li>用Google帳號打開 <a href="https://console.firebase.google.com" target="_blank" rel="noopener">console.firebase.google.com</a>，建立一個專案。</li>
+<li>左邊選Databases &amp; Storage，再選Realtime Database，按Create database。地區選新加坡，再選Locked mode。</li>
+<li>打開Rules分頁，全部換成下面這段，按Publish。<textarea readonly id="rules" rows="4">${esc(RULES)}</textarea></li>
+<li>回到Data分頁，複製最上面的https網址，貼到上面那一格。</li></ol></details>`;
 function create() {
   const mine = store.get('mine', []), old = [...mine, ...(ui.cloudRooms || []).filter(c => !mine.some(m => m.hash === c.hash))].slice(0, 10);
   const f = (id, label, hint, tagName = 'input', ph = '') => `<label for="${id}">${label}<small>${hint}</small></label>` +
     (tagName === 'input' ? `<input id="${id}" data-draft placeholder="${ph}" autocomplete="off">` : `<textarea id="${id}" data-draft placeholder="${ph}"></textarea>`);
   return `<div class="top"><h1>舞蹈比賽<em>即時計分</em></h1><p>由海選到冠軍 分數打完就有結果</p></div><div class="foot">@chilinng.select</div><div class="pad">
+    <p></p>${btn('demo', '先用示範資料試一次')}
     ${old.length ? `<h2>繼續之前的比賽</h2>${old.map(o => btn('goto', esc(o.name), 'go', o.hash)).join('<p></p>')}<h2>建立新比賽</h2>` : ''}
     ${f('name', '比賽名稱', '評審會在手機頂部看到')}
-    ${inClaude ? '' : f('db', 'Firebase資料庫網址(可以不填)', '不填：這一部手機輸入所有評審的分數。填了：每位評審用自己手機')}
+    ${inClaude ? '' : f('db', 'Firebase資料庫網址(可以不填)', '不填：這一部手機輸入所有評審的分數。填了：每位評審用自己手機') + dbHelp}
     ${f('js', '評審', '每行一位', 'textarea', '評審A&#10;評審B&#10;評審C')}
     ${f('ps', '選手', '每行一位。名字前面可以加號碼，不加就自動編號', 'textarea', '小明&#10;阿花&#10;或者：12 小明')}
     <label>滿分</label><div class="seg">${[10, 100].map(x => btn('max', x + '分', '', x, `aria-pressed="${(ui.max || 10) === x}"`)).join('')}</div>
     ${ui.err ? `<p class="warn" role="alert">${esc(ui.err)}</p>` : ''}<p></p>
-    ${btn('demo', '先用示範資料試一次')}<p></p>${btn('create', ui.busy ? '建立中…' : '建立比賽', 'go', '', ui.busy ? 'disabled' : '')}</div>`;
+    ${btn('create', ui.busy ? '建立中…' : '建立比賽', 'go', '', ui.busy ? 'disabled' : '')}</div>`;
 }
 
 /* ---------- organiser ---------- */
@@ -173,7 +183,7 @@ function hostSetup() {
 // One phone: a score box per judge for each contestant.
 function oneScore() {
   if (room.qual) return '<p>晉級名單已確定，請到「對戰」。要改分，先在「對戰」退回海選。</p>';
-  const js = L.judges(room), ps = L.players(room), max = room.cfg.max || 10, has = (j, p) => room.s?.[j]?.[p];
+  const js = L.judges(room), ps = L.players(room), max = maxOf(), has = (j, p) => numOr(room.s?.[j]?.[p]);
   if (!js.length || !ps.length) return '<p>先在「設定」加入評審和選手。</p>';
   if (!ps.some(p => p.id === ui.sel) || !js.some(j => j.id === ui.j)) {
     const p = ps.find(q => js.some(j => has(j.id, q.id) === undefined)) || ps[0];
@@ -197,13 +207,13 @@ function oneVote(m, js) {
     `<p></p>${btn('decide', n < js.length ? `已選${n}/${js.length}位評審` : '確定這場結果', 'go sure', '', n < js.length ? 'disabled' : '')}`;
 }
 function hostRank() {
-  const rows = L.ranking(room), js = L.judges(room), size = room.cfg.size || 8, c = L.cut(rows, size);
+  const rows = L.ranking(room), js = L.judges(room), size = sizeOf(), c = L.cut(rows, size);
   const miss = js.map((j, i) => ({ name: j.name, n: rows.filter(r => r.scores[i] === undefined).length })).filter(x => x.n);
   const locked = !!room.qual;
   let out = `<div class="seg">${[8, 16].map(x => btn('size', x + '強', '', x, `aria-pressed="${size === x}" ${locked ? 'disabled' : ''}`)).join('')}</div>`;
   if (locked) out += `<p><b>晉級名單已確定。</b></p>`;
   else if (!js.length || rows.length < 2) out += '<p class="warn">至少要有1位評審和2位選手。</p>';
-  else if (miss.length) out += `<p class="warn">還欠分數：${miss.map(m => `${esc(m.name)}欠${m.n}個`).join('、')}</p>`;
+  else if (miss.length) out += `<p class="warn">還欠分數：${miss.map(m => `${esc(m.name)}欠${m.n}個`).join('、')}</p><p class="dim">有選手缺席的話，到「設定」刪除那個名字，就不用等。</p>`;
   else {
     if (rows.length <= size) out += `<p>只有${rows.length}位選手，全部晉級，空位當輪空。</p>`;
     if (c.tied.length) out += `<h2>同分，要選${c.need}位</h2><p>這${c.tied.length}位同樣是${c.tied[0].total}分。加賽後按晉級者的名字。</p><div class="chips">${c.tied.map(r => btn('tie', tag(r.id), ui.tie.includes(r.id) ? 'on' : '', r.id, `aria-pressed="${ui.tie.includes(r.id)}"`)).join('')}</div>`;
@@ -216,8 +226,8 @@ function hostRank() {
 }
 function hostBattle() {
   if (!room.qual) return '<p>先在「排名」確定晉級名單。</p>';
-  const q = Object.values(room.qual), size = room.cfg.size || 8;
-  const back = `<h2>退回</h2><p class="dim">會清除對戰表和所有投票，海選分數保留。</p>${risky('unqual', '退回海選')}`;
+  const q = Object.values(room.qual), size = sizeOf();
+  const back = `<h2>退回</h2><p class="dim">會清除對戰表和所有投票，海選分數保留。有晉級者臨時退出時：退回海選，到「設定」刪除那個名字，再重新確定名單，後一名會自動補上。</p>${risky('unqual', '退回海選')}`;
   if (!room.br) {
     const s = ui.slots, left = q.filter(id => !s.includes(id));
     return `<h2>排對戰表</h2><p>按名字，會依次填入下一個空位。按已填的位置可以取走。</p><div class="chips">${left.map(id => btn('fill', tag(id), '', id)).join('') || '全部排好了。'}</div><p></p>${btn('seed', '先按名次填好(第1對第' + size + ')')}` +
@@ -247,7 +257,7 @@ function judge() {
   const me = room.cfg.judges[at.me], head = top_('評審：' + me);
   if (room.br) return head + judgeBattle();
   if (room.qual) return head + `<div class="pad"><h1>晉級名單</h1><p>等主辦排好對戰表，這裡會自動跳到投票。</p>${Object.values(room.qual).map(id => `<div class="row">${tag(id)}</div>`).join('')}</div>`;
-  const ps = L.players(room), mine = room.s?.[at.me] || {}, done = ps.filter(p => mine[p.id] !== undefined).length, max = room.cfg.max || 10;
+  const ps = L.players(room), mine = Object.fromEntries(Object.entries(room.s?.[at.me] || {}).filter(e => typeof e[1] === 'number')), done = ps.filter(p => mine[p.id] !== undefined).length, max = maxOf();
   if (!ps.length) return head + '<p class="pad">主辦還沒有加入選手。</p>';
   if (!ps.some(p => p.id === ui.sel)) { ui.sel = (ps.find(p => mine[p.id] === undefined) || ps[0]).id; ui.entry = null; }
   const p = P(ui.sel), has = mine[ui.sel];
@@ -342,16 +352,16 @@ const act = {
   size(x) { if (unlocked()) { ui.tie = []; write({ 'cfg/size': +x }); } },
   tie(id) { ui.tie = ui.tie.includes(id) ? ui.tie.filter(x => x !== id) : [...ui.tie, id]; },
   qual() {
-    const rows = L.ranking(room), c = L.cut(rows, room.cfg.size || 8), t = c.tied.filter(r => ui.tie.includes(r.id));
+    const rows = L.ranking(room), c = L.cut(rows, sizeOf()), t = c.tied.filter(r => ui.tie.includes(r.id));
     if (room.qual || rows.some(r => r.missing) || t.length !== c.need) return;
     ui.slots = []; ui.tab = 'battle'; scrollTo(0, 0);
     write({ qual: Object.fromEntries([...c.sure, ...t].map((r, i) => ['q' + String(i).padStart(2, '0'), r.id])) });
   },
-  fill(id) { const n = room.cfg.size || 8; for (let i = 0; i < n; i++) if (!ui.slots[i]) { ui.slots[i] = id; break; } },
-  seed() { const q = Object.values(room.qual); ui.slots = L.seedOrder(room.cfg.size || 8).map(n => q[n - 1]); },
+  fill(id) { const n = sizeOf(); for (let i = 0; i < n; i++) if (!ui.slots[i]) { ui.slots[i] = id; break; } },
+  seed() { const q = Object.values(room.qual); ui.slots = L.seedOrder(sizeOf()).map(n => q[n - 1]); },
   take(n) { ui.slots[+n] = undefined; },
   start() {
-    const q = Object.values(room.qual || {}), size = room.cfg.size || 8;
+    const q = Object.values(room.qual || {}), size = sizeOf();
     if (room.br || !q.every(id => ui.slots.includes(id))) return;
     const slots = {}; ui.slots.forEach((id, i) => { if (id) slots['s' + i] = id; }); write({ br: { size, slots } }); scrollTo(0, 0);
   },
@@ -376,7 +386,7 @@ const act = {
     write(Object.fromEntries(js.map(j => [`v/${m.id}/r${m.k}/${j.id}`, ui.votes[j.id]]))); scrollTo(0, 0);
   },
   key(k) {
-    const max = room.cfg.max || 10; let e = ui.entry ?? ''; ui.err = '';
+    const max = maxOf(); let e = ui.entry ?? ''; ui.err = '';
     if (k === 'x') { e = ui.entry === null ? '' : e.slice(0, -1); ui.entry = e; return; }
     if (k === '.') { if (e.includes('.')) return; e = (e || '0') + '.'; } else e = (e === '0' ? '' : e) + k;
     if (/\.\d{3}/.test(e)) { ui.err = '最多2位小數。'; return; }

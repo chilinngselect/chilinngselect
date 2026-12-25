@@ -9,8 +9,8 @@
   function ranking(room) {
     const js = judges(room);
     const rows = players(room).map(p => {
-      const scores = js.map(j => room.s?.[j.id]?.[p.id]);
-      const got = scores.filter(x => typeof x === 'number');
+      const scores = js.map(j => room.s?.[j.id]?.[p.id]).map(x => typeof x === 'number' ? x : undefined);
+      const got = scores.filter(x => x !== undefined);
       return { ...p, scores, missing: js.length - got.length, total: Math.round(got.reduce((a, b) => a + b, 0) * 100) / 100 };
     });
     rows.sort((a, b) => b.total - a.total || a.no - b.no);
